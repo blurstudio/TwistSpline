@@ -103,27 +103,40 @@ void multiLinearIndexes(
     std::vector<IndexType> &segIdxs
 )
 {
-    // The params aren't necessarily sorted, so to do the "merge", I have to sort them first.
-    // but, so I can 'unsort' them, I'm doing this the annoying way, by index
-    std::vector<IndexType> pOrder(params.size());
-    std::iota(pOrder.begin(), pOrder.end(), 0);
-    // Params usually come in already sorted, so skip the sort when we can
-    if (!std::is_sorted(params.begin(), params.end())) {
-        std::sort(pOrder.begin(), pOrder.end(), [&params](IndexType i1, IndexType i2) {
-            return params[i1] < params[i2];
-        });
+    const std::size_t numParams = params.size();
+    segTs.resize(numParams);
+    segIdxs.resize(numParams);
+
+    // Params usually come in already sorted; avoid allocating pOrder on that fast path
+    if (std::is_sorted(params.begin(), params.end())) {
+        auto ubIt = samp.begin();
+        for (std::size_t i = 0; i < numParams; ++i) {
+            Float t = params[i];
+            while (ubIt != samp.end() && !(t < *ubIt)) {
+                ++ubIt;
+            }
+            linearIndexFromBound(t, samp, ubIt, segTs[i], segIdxs[i]);
+        }
+        return;
     }
 
-    segTs.resize(params.size());
-    segIdxs.resize(params.size());
+    // The params aren't necessarily sorted, so to do the "merge", I have to sort them first.
+    // but, so I can 'unsort' them, I'm doing this the annoying way, by index
+    std::vector<IndexType> pOrder(numParams);
+    std::iota(pOrder.begin(), pOrder.end(), 0);
+    std::sort(pOrder.begin(), pOrder.end(), [&params](IndexType i1, IndexType i2) {
+        return params[i1] < params[i2];
+    });
+
     // Because the params are sorted, each upper bound can't be before the previous one
     auto ubIt = samp.begin();
-    for (IndexType i = 0; i < params.size(); ++i) {
-        Float t = params[pOrder[i]];
+    for (std::size_t i = 0; i < numParams; ++i) {
+        const IndexType idx = pOrder[i];
+        Float t = params[idx];
         while (ubIt != samp.end() && !(t < *ubIt)) {
             ++ubIt;
         }
-        linearIndexFromBound(t, samp, ubIt, segTs[pOrder[i]], segIdxs[pOrder[i]]);
+        linearIndexFromBound(t, samp, ubIt, segTs[idx], segIdxs[idx]);
     }
 }
 
@@ -644,6 +657,30 @@ class TwistSplineSegment {
         Float len = getLength();
         Float angleRange = endAngle - startAngle;
 
+        if (angleRange == 0.0 && len > 0.0) {
+            if (startAngle == 0.0) {
+                for (IndexType i = 0; i <= lutSteps; ++i) {
+                    twistVals[i] = 0.0;
+                    tnormals[i] = rnormals[i];
+                    tbinormals[i] = cross(tangents[i], rnormals[i]);
+                }
+            }
+            else {
+                const Float ca = cos(startAngle);
+                const Float sa = sin(startAngle);
+                for (IndexType i = 0; i <= lutSteps; ++i) {
+                    twistVals[i] = startAngle;
+                    const Vector &x = rnormals[i];
+                    const Vector &y = rbinormals[i];
+                    const Vector &n = tangents[i];
+                    Vector tn = x * ca + y * sa;
+                    tnormals[i] = tn;
+                    tbinormals[i] = cross(n, tn);
+                }
+            }
+            return;
+        }
+
         for (IndexType i = 0; i <= lutSteps; ++i) {
             Float perc = sampleLengths[i] / len; // parameterize by length
             Float angle = (angleRange * perc) + startAngle;
@@ -881,40 +918,52 @@ class TwistSpline {
         const std::vector<Float> &lv /*lockVals*/, std::vector<Float> &res
     )
     {
-        // first, build the param matrix
-        std::vector<std::array<Float, 3>> mat;
         IndexType len = static_cast<IndexType>(rv.size());
         if (len <= 1) {
             return;
         }
-        mat.resize(len);
         res.resize(len);
 
-        // Build the matrix
-        // Start case
-        mat[0][0] = 0.0;
-        mat[0][1] = -1.0;
-        mat[0][2] = 1.0 - lv[0];
-        res[0] = -lv[0] * rv[0] + (1.0 - lv[0]) * (cv[1] - cv[0]);
-
-        // Mid Cases
-        for (IndexType i = 1; i < len - 1; ++i) {
-            Float A = (cv[i] - cv[i - 1]) / (cv[i + 1] - cv[i - 1]);
-            mat[i][0] = (1.0 - lv[i]) * (1.0 - A);
-            mat[i][1] = -1.0;
-            mat[i][2] = (1.0 - lv[i]) * A;
-            res[i] = -lv[i] * rv[i];
+        // Fused tridiagonal assembly + Thomas forward sweep (main diagonal is always -1.0)
+        static constexpr std::size_t StackCap = 64;
+        Float stackC[StackCap];
+        std::vector<Float> heapC;
+        Float *cPrime = stackC;
+        if (len > StackCap) {
+            heapC.resize(len);
+            cPrime = heapC.data();
         }
 
-        // End case
-        IndexType e = len - 1;
-        mat[e][0] = 1.0 - lv[e];
-        mat[e][1] = -1.0;
-        mat[e][2] = 0.0;
-        res[e] = -lv[e] * rv[e] - (1.0 - lv[e]) * (cv[e] - cv[e - 1]);
+        // Start case (mat[0][1] == -1.0)
+        Float prevC = (1.0 - lv[0]) / Float(-1.0);
+        Float prevR = (-lv[0] * rv[0] + (1.0 - lv[0]) * (cv[1] - cv[0])) / Float(-1.0);
+        cPrime[0] = prevC;
+        res[0] = prevR;
 
-        // Then pass it to the solver
-        solveTridiagonalMatrix(mat, res);
+        // Mid cases
+        for (IndexType i = 1; i < len - 1; ++i) {
+            Float A = (cv[i] - cv[i - 1]) / (cv[i + 1] - cv[i - 1]);
+            Float oneMinusLv = 1.0 - lv[i];
+            Float ai = oneMinusLv * (1.0 - A);
+            Float ci = oneMinusLv * A;
+            Float denom = Float(-1.0) - ai * prevC;
+            prevC = ci / denom;
+            prevR = (-lv[i] * rv[i] - ai * prevR) / denom;
+            cPrime[i] = prevC;
+            res[i] = prevR;
+        }
+
+        // End case (mat[e][2] == 0.0)
+        IndexType e = len - 1;
+        Float ae = 1.0 - lv[e];
+        Float denom = Float(-1.0) - ae * prevC;
+        Float rhsE = -lv[e] * rv[e] - ae * (cv[e] - cv[e - 1]);
+        res[e] = (rhsE - ae * prevR) / denom;
+
+        // Back substitution
+        for (IndexType i = len - 1; i-- > 0;) {
+            res[i] = res[i] - cPrime[i] * res[i + 1];
+        }
     }
 
     /**
@@ -927,40 +976,51 @@ class TwistSpline {
         const std::vector<Float> &lv /*lockVals*/, std::vector<Float> &res
     )
     {
-        // first, build the param matrix
-        std::vector<std::array<Float, 3>> mat;
         IndexType len = static_cast<IndexType>(rv.size());
         if (len <= 1) {
             return;
         }
-        mat.resize(len);
         res.resize(len);
 
-        // Build the matrix
-        // Start case
-        mat[0][0] = 0.0;
-        mat[0][1] = -1.0;
-        mat[0][2] = 1.0 - lv[0];
-        res[0] = lv[0] * rv[0];
-
-        // Mid Cases
-        for (IndexType i = 1; i < len - 1; ++i) {
-            Float A = (cv[i] - cv[i - 1]) / (cv[i + 1] - cv[i - 1]);
-            mat[i][0] = (1.0 - lv[i]) * (1.0 - A);
-            mat[i][1] = -1.0;
-            mat[i][2] = (1.0 - lv[i]) * A;
-            res[i] = lv[i] * rv[i];
+        // Fused tridiagonal assembly + Thomas forward sweep (main diagonal is always -1.0)
+        static constexpr std::size_t StackCap = 64;
+        Float stackC[StackCap];
+        std::vector<Float> heapC;
+        Float *cPrime = stackC;
+        if (len > StackCap) {
+            heapC.resize(len);
+            cPrime = heapC.data();
         }
 
-        // End case
-        IndexType e = len - 1;
-        mat[e][0] = 1.0 - lv[e];
-        mat[e][1] = -1.0;
-        mat[e][2] = 0.0;
-        res[e] = lv[e] * rv[e];
+        // Start case (mat[0][1] == -1.0)
+        Float prevC = (1.0 - lv[0]) / Float(-1.0);
+        Float prevR = (lv[0] * rv[0]) / Float(-1.0);
+        cPrime[0] = prevC;
+        res[0] = prevR;
 
-        // Then pass it to the solver
-        solveTridiagonalMatrix(mat, res);
+        // Mid cases
+        for (IndexType i = 1; i < len - 1; ++i) {
+            Float A = (cv[i] - cv[i - 1]) / (cv[i + 1] - cv[i - 1]);
+            Float oneMinusLv = 1.0 - lv[i];
+            Float ai = oneMinusLv * (1.0 - A);
+            Float ci = oneMinusLv * A;
+            Float denom = Float(-1.0) - ai * prevC;
+            prevC = ci / denom;
+            prevR = (lv[i] * rv[i] - ai * prevR) / denom;
+            cPrime[i] = prevC;
+            res[i] = prevR;
+        }
+
+        // End case (mat[e][2] == 0.0)
+        IndexType e = len - 1;
+        Float ae = 1.0 - lv[e];
+        Float denom = Float(-1.0) - ae * prevC;
+        res[e] = (lv[e] * rv[e] - ae * prevR) / denom;
+
+        // Back substitution
+        for (IndexType i = len - 1; i-- > 0;) {
+            res[i] = res[i] - cPrime[i] * res[i + 1];
+        }
     }
 
     /**
@@ -1040,6 +1100,32 @@ class TwistSpline {
                 matrixAtParam(
                     params[i], tans[i], norms[i], binorms[i], trans[i], scls[i], twists[i], twisted
                 );
+            }
+            return;
+        }
+
+        // Fast path when params are already sorted: sweep remap directly with zero temporary buffers
+        if (std::is_sorted(params.begin(), params.end())) {
+            auto ubIt = remap.begin();
+            for (IndexType i = 0; i < numParams; ++i) {
+                Float t = params[i];
+                while (ubIt != remap.end() && !(t < *ubIt)) {
+                    ++ubIt;
+                }
+                Float segT;
+                IndexType segIdx;
+                linearIndexFromBound(t, remap, ubIt, segT, segIdx);
+                const Segment &seg = *segments[segIdx];
+                if (twisted) {
+                    seg.twistedMatrixAtParam(
+                        segT, tans[i], norms[i], binorms[i], trans[i], scls[i], twists[i]
+                    );
+                }
+                else {
+                    seg.rawMatrixAtParam(
+                        segT, tans[i], norms[i], binorms[i], trans[i], scls[i], twists[i]
+                    );
+                }
             }
             return;
         }
